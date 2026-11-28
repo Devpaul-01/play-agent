@@ -117,9 +117,9 @@ play-agent/
 │   │   ├── main.py             # `play-agent` group + `repair` command; wires everything
 │   │   └── evaluate.py         # `play-agent eval adversarial|benchmark`
 │   ├── orchestrator/
-│   │   ├── states.py           # Phase enum, Candidate, RunState, events, Effects
-│   │   ├── transitions.py      # pure state machine: (state, event) -> (state, effect)
-│   │   ├── driver.py           # executes effects against tools/diagnoser/store
+│   │   ├── states.py           # Phase enum, Candidate, RunState, event dataclasses
+│   │   ├── transitions.py      # pure function: transition(state, event) -> RunState
+│   │   ├── driver.py           # run loop: performs the I/O for each phase, feeds events back
 │   │   └── groq_diagnoser.py   # LLM prompts, tool schemas, response parsing, cost
 │   ├── tools/
 │   │   ├── contracts.py        # ToolBelt protocol + report parsing + evidence types
@@ -144,7 +144,7 @@ play-agent/
 │       ├── metrics.py          # aggregate metrics
 │       ├── adversarial.py      # attack scenarios against the validator
 │       └── formatting.py       # table / JSON output
-└── tests/                      # 20 test modules + tests/data (real Playwright report)
+└── tests/                      # 21 test modules + tests/data (real Playwright report)
 ```
 
 **Entry points**
@@ -156,6 +156,9 @@ play-agent/
 | `scripts/smoke_test_groq_diagnoser.py` | standalone script (needs `python-dotenv`, which is **not** a declared dependency — confirmed by searching `pyproject.toml` and `uv.lock`) |
 
 **Layering.** `cli` → `orchestrator` → `tools` → `sandbox`. The orchestrator's
-`transitions.py` is pure (no I/O); every side effect is requested as an
-`Effect` and carried out by `driver.py`. `config.py` is the only module that
-reads environment variables.
+`transitions.py` is pure (no I/O): `transition(state, event)` returns a new
+immutable `RunState`. `driver.py` owns the loop — for the current phase it
+performs the I/O (tool call or LLM call), wraps the result in an event, calls
+`transition`, and repeats until the state is terminal. Under `src/`,
+`config.py` is the only module that reads environment variables (the
+standalone `scripts/smoke_test_groq_diagnoser.py` also reads two directly).

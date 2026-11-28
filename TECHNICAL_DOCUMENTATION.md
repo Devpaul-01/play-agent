@@ -20,6 +20,8 @@
 3. [Project structure](#3-project-structure)
 4. [System architecture](#4-system-architecture)
 5. [Core execution flows](#5-core-execution-flows)
+6. [APIs and interfaces](#6-apis-and-interfaces)
+7. [Data architecture](#7-data-architecture)
 
 ---
 
@@ -379,3 +381,236 @@ applies a mutation (`eval/mutations.py`) to the copy's frontend source, and runs
 the real pipeline against it; `eval/metrics.py` aggregates results and
 `eval/formatting.py` prints a comparison. See §14 for an important caveat about
 where the benchmark gets its failing report.
+
+---
+
+## 6. APIs and interfaces
+
+`play-agent` exposes **no HTTP API and no network listener**. Its interfaces
+are a CLI, a set of files it reads and writes, two forced LLM tool calls, a
+Docker container, and in-process Python protocols.
+
+### 6.1 Command-line interface
+
+```
+play-agent repair TEST_FILE_PATH TEST_TITLE
+    [--reps INTEGER]        default 3     verification repetitions
+    [--log-path PATH]       default $PLAY_AGENT_LOG_PATH or play_agent.log
+    [--output-dir PATH]     default $PLAY_AGENT_OUTPUT_DIR or play-agent-output
+    [--probe-dom]           advisory live-DOM probe, logged only
+
+play-agent eval adversarial
+
+play-agent eval benchmark
+    [--model TEXT]...       repeatable; default $PLAY_AGENT_GROQ_MODEL
+    [--reps INTEGER]        default 3
+    [--work-dir PATH]       default: temp dir, deleted afterwards
+    [--output PATH]         also write full results as JSON
+```
+
+* `TEST_FILE_PATH` must exist (`click.Path(exists=True)`) **and** lie inside
+  `PLAY_AGENT_APP_PATH`, otherwise the belt raises `ToolError`
+  ("... is not inside the app under test").
+* `TEST_TITLE` must equal the title in Playwright's report exactly.
+* **Exit codes.** `repair`: `0` only when the run `SUCCEEDED`; `1` for
+  `REJECTED`, `FAILED`, `Configuration error`, or `Sandbox error`.
+  `eval adversarial`: `1` if any attack was not blocked. `eval benchmark`: `1`
+  on configuration error, duplicate `--model`, or when no scenario produced a
+  result.
+* **`--reps` is not range-checked** (see §14: `--reps 0` is accepted).
+
+### 6.2 Files consumed
+
+**Playwright JSON report** (`results.json`; default location is
+`<nearest ancestor of the test file containing playwright.config.*>/test-results/results.json`,
+falling back to `<test dir>/test-results/results.json`). Fields actually read by
+`contracts.collect_failure_evidence`:
+
+```
+suites[].file                       matched by basename only
+suites[].suites[]                   walked recursively
+suites[].specs[].title              exact match against TEST_TITLE
+specs[].tests[].results[]           last non-passed/non-skipped result, else last result
+results[].error.message / .stack    ANSI escapes stripped
+results[].attachments[].name/path   first name starting "screenshot" / "trace"
+```
+
+A real captured report lives at `tests/data/playwright_real_failed_report.json`
+and is used by the tests.
+
+**Test source** (`Path(evidence.test_file_path).read_text()`), and, when
+configured, `*.tsx` files under `PLAY_AGENT_COMPONENT_SRC_ROOT`.
+
+### 6.3 Files produced
+
+| Artifact | Path | Written by |
+|---|---|---|
+| Report | `<output_dir>/<run_id>/report.md` | `report.write_run_artifacts` (always) |
+| Diff | `<output_dir>/<run_id>/repair.diff` | same, only on success with a diff |
+| Database | `PLAY_AGENT_DB_PATH` (default `play_agent.sqlite3`) | `Store` |
+| Run log | `--log-path` / `PLAY_AGENT_LOG_PATH` (default `play_agent.log`), appended | `RunLogger` |
+| Sandbox output dir | `tempfile.mkdtemp(prefix="play-agent-<run>-")`, mounted at `/output` | `Sandbox`; **never deleted** by the tool |
+
+`repair.diff` uses `a/<path>` / `b/<path>` headers relative to the app root, so
+`git apply repair.diff` from that root applies it.
+
+### 6.4 LLM interface (Groq chat completions)
+
+Two calls, each forced to a single function via `tool_choice`. No sampling
+parameters (temperature, max tokens, seed) are set — provider defaults apply.
+Client options: `max_retries=3`, `timeout=30.0s`.
+
+`report_diagnosis` — arguments:
+```json
+{ "repairable": true,
+  "candidates": [ { "locator_call_id": "L11C11", "reasoning": "..." } ] }
+```
+`report_repair_expression` — arguments:
+```json
+{ "new_locator_expression": "page.getByTestId(\"username-field\")" }
+```
+Response handling: a missing tool call, wrong function name, non-JSON arguments,
+or a candidate lacking a required field raises `DiagnoserError`; a missing or
+non-string expression raises `DiagnoserError`. `repairable=false` returns zero
+candidates (a legitimate outcome, not an error). Cost is estimated from usage
+with **hard-coded** rates of $0.59 / $0.79 per million prompt / completion
+tokens, regardless of the configured model.
+
+### 6.5 In-process interfaces
+
+```python
+class Diagnoser(Protocol):                       # orchestrator/driver.py
+    def diagnose_with_usage(self, evidence: FailureEvidence, test_source: str,
+                            is_re_diagnosis: bool) -> DiagnosisResult: ...
+    def propose_repair(self, evidence: FailureEvidence, candidate: Candidate) -> str: ...
+
+class ToolBelt(Protocol):                        # orchestrator/driver.py
+    def collect_failure_evidence(self, test_file_path, test_title) -> FailureEvidence: ...
+    def apply_patch(self, test_file_path, locator_call_id, new_locator_expression) -> PatchApplyResult: ...
+    def run_verification(self, test_file_path, test_title, reps: int = 3) -> VerificationResult: ...
+
+class SandboxExecutor(Protocol):                 # tools/contracts.py
+    def exec_run(self, command: list[str]) -> tuple[int, str]: ...
+```
+
+| Type | Fields |
+|---|---|
+| `FailureEvidence` (frozen) | `test_file_path, test_title, error_message, stack_trace, screenshot_path, trace_path, component_source_context=None` |
+| `PatchApplyResult` | `applied: bool, reason: str \| None, diff: str \| None` |
+| `VerificationResult` | `outcome: "pass"\|"fail"\|"flaky", reps_run: int, logs: str` |
+| `DomProbeResult` | `candidate_selector, resolved, matched_count, is_visible, is_unique` |
+| `Candidate` (frozen) | `rank, locator_call_id, reasoning, new_locator_expr=None` |
+| `DiagnosisResult` | `candidates: tuple[Candidate, ...], usage: TokenUsage` |
+| `DriverResult` | `run_id, final_phase, rejection_reason, attempts_made, diff=None, applied_expression=None` |
+
+`probe_live_dom` is **not** part of the `ToolBelt` protocol; the driver looks it
+up with `getattr(self._tools, "probe_live_dom", None)`. The protocol's
+`reps: int = 3` default differs from the real belt's `reps: int | None = None`;
+the driver never passes `reps`, so the belt's configured `verification_reps`
+(from `--reps`) applies.
+
+### 6.6 Sandbox interface
+
+`Sandbox.exec_run(command) -> (exit_code, output)` runs in the container with
+`workdir=/app`. Verification command:
+`npx playwright test <path relative to /app> --grep <re.escape(title)>`.
+The DOM probe command is `node -e <contents of probe_dom.js> <json>`, where the
+JSON is `{appUrl, candidateExpression, replayActions}` and the script's last
+non-blank stdout line is `{resolved, matchedCount, isVisible}`. The script
+supports replay steps `goto`, `click`, `fill` and skips unknown types. The driver
+never supplies replay actions, so the probe only ever sees the app's landing page.
+
+### 6.7 Error surface
+
+| Error | Raised by | Meaning | Driver effect |
+|---|---|---|---|
+| `ConfigError` | `Config.from_env` | missing/invalid env var | CLI prints, exit 1 |
+| `ToolError` | `contracts`, belt | missing test file/report, report not JSON, test not found in report, file outside app, sandbox failure during verification/probe | run → `FAILED` |
+| `DiagnoserError` | `GroqDiagnoser` | provider failure after retries, malformed reply | run → `FAILED` |
+| `SandboxError` | `Sandbox` | Docker unreachable, image missing, start/exec failure, exec timeout | at start: CLI exit 1; during verification: wrapped in `ToolError` |
+| `WorkspaceError` | `PatchWorkspace` | not a directory, used outside `with`, file missing | wrapped in `ToolError` where the belt calls it |
+| `IllegalTransition` | `transition` | event not valid for phase / already terminal | programming error; propagates (the driver finalises the run row, then re-raises) |
+
+---
+
+## 7. Data architecture
+
+Persistence is a single SQLite file with two tables, created idempotently on
+every `Store(...)` construction by running `store/schema.sql`
+(`CREATE TABLE IF NOT EXISTS`). There is no migration mechanism and no schema
+version — **changing the schema for an existing database file is unsupported by
+the code** (Unknown: intended migration strategy).
+
+### 7.1 Tables
+
+**`runs`** — one row per `Driver.run()`.
+
+| Column | Type / constraint | Notes |
+|---|---|---|
+| `id` | `TEXT PRIMARY KEY` | `uuid4` minted by the driver |
+| `test_identifier` | `TEXT NOT NULL`, indexed | `"<test_file_path>::<test_title>"` |
+| `repo_commit_ref` | `TEXT` | **never written** by any code path (always NULL) |
+| `created_at` | `TEXT NOT NULL` | ISO-8601 UTC |
+| `updated_at` | `TEXT NOT NULL` | schema comment says "bumped on every state transition"; code only updates it **once, at the terminal state** |
+| `final_state` | `TEXT CHECK IN ('succeeded','failed','rejected','cancelled')` | NULL while running; `'cancelled'` is **never written** |
+| `rejection_reason` | `TEXT` | holds the reason for both `rejected` and `failed` |
+
+**`attempts`** — one row per candidate that reached verification.
+
+| Column | Type / constraint | Notes |
+|---|---|---|
+| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | |
+| `run_id` | `TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE`, indexed | |
+| `candidate_rank` | `INTEGER NOT NULL` | 1..3 |
+| `attempt_kind` | `CHECK IN ('candidate','re_diagnosis')` | the driver only ever writes `'candidate'` |
+| `diagnosis_reasoning` | `TEXT` | model's reasoning |
+| `patch_locator_call_id`, `patch_new_locator_expr` | `TEXT` | the patch |
+| `verification_outcome` | `CHECK IN ('pass','fail','flaky')` | |
+| `verification_reps` | `INTEGER` | |
+| `token_usage_prompt`, `token_usage_completion` | `INTEGER` | diagnosis-call usage, see below |
+| `estimated_cost_usd` | `REAL` | |
+| `state_entered_at` | `TEXT NOT NULL` | set when the `Attempt` object is constructed, i.e. **after** verification finished |
+| `state_duration_ms` | `INTEGER` | verification wall time |
+
+Relationship: `runs 1 — N attempts`, enforced with `PRAGMA foreign_keys = ON`
+(set in the schema script and again on each connection).
+
+### 7.2 Lifecycle and ownership
+
+* The `runs` row is inserted at the start of `Driver.run`. It is updated only
+  when the run reaches a terminal phase (including `FAILED`; for unexpected
+  exceptions the driver finalises the row before re-raising). A hard crash
+  therefore leaves a row with `final_state` NULL.
+* An `attempts` row is created at the end of the `VERIFYING` step
+  (`create_attempt`, then `update_attempt_verification`). Candidates that fail
+  validation never reach verification and are **not** stored in `attempts`; they
+  appear only in the JSON-lines log.
+* Rows are never deleted or pruned by the application; retention is unmanaged
+  (Unknown: any retention policy — a schema comment refers to one, no code
+  implements it).
+* The sandbox output directory and the scratch workspace are the only other
+  state. The scratch workspace is removed on exit; the output directory is not.
+
+### 7.3 Transactions and consistency
+
+Every `Store` method issues one statement and calls `commit()` immediately.
+There are no multi-statement transactions, so a run is a sequence of
+independently committed writes, deliberately leaving a readable partial trail
+after a crash. `Store` holds one `sqlite3` connection, is documented as not
+thread-safe, and is not closed by the `repair` CLI path (only the eval runner
+uses `with Store(...)`).
+
+### 7.4 Token and cost accounting (confirmed by reading `driver.py`)
+
+`Driver._pending_usage` is set once per *diagnosis* call and copied onto
+**every** attempt row created until the next diagnosis. A run with three
+verified-then-failed candidates therefore stores the same token/cost figures
+three times; summing `estimated_cost_usd` over attempts (as
+`eval/metrics.py` does) over-counts diagnosis cost, while the
+`propose_repair` calls — which return no usage — are not counted at all.
+
+### 7.5 Caching and in-memory state
+
+There is no cache. In-memory state is the immutable `RunState`, the driver's
+`_pending_usage` and `_last_applied`, and the scratch workspace on disk. Nothing
+is resumed across processes: a run cannot be continued after a crash.

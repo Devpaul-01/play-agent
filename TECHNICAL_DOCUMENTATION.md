@@ -528,7 +528,7 @@ never supplies replay actions, so the probe only ever sees the app's landing pag
 | `ToolError` | `contracts`, belt | missing test file/report, report not JSON, test not found in report, file outside app, sandbox failure during verification/probe | run → `FAILED` |
 | `DiagnoserError` | `GroqDiagnoser` | provider failure after retries, malformed reply | run → `FAILED` |
 | `SandboxError` | `Sandbox` | Docker unreachable, image missing, start/exec failure, exec timeout | at start: CLI exit 1; during verification: wrapped in `ToolError` |
-| `WorkspaceError` | `PatchWorkspace` | not a directory, used outside `with`, file missing | wrapped in `ToolError` where the belt calls it |
+| `WorkspaceError` | `PatchWorkspace` | not a directory, used outside `with`, file missing | wrapped in `ToolError` inside `apply_patch` / `run_verification`; **not** wrapped when raised while entering the belt, so a non-directory `PLAY_AGENT_APP_PATH` ends in an uncaught traceback (confirmed by running the CLI) |
 | `IllegalTransition` | `transition` | event not valid for phase / already terminal | programming error; propagates (the driver finalises the run row, then re-raises) |
 
 ---

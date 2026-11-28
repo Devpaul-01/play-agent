@@ -22,6 +22,7 @@
 5. [Core execution flows](#5-core-execution-flows)
 6. [APIs and interfaces](#6-apis-and-interfaces)
 7. [Data architecture](#7-data-architecture)
+8. [Core business logic](#8-core-business-logic)
 
 ---
 
@@ -614,3 +615,145 @@ three times; summing `estimated_cost_usd` over attempts (as
 There is no cache. In-memory state is the immutable `RunState`, the driver's
 `_pending_usage` and `_last_applied`, and the scratch workspace on disk. Nothing
 is resumed across processes: a run cannot be continued after a crash.
+
+---
+
+## 8. Core business logic
+
+### 8.1 Locator discovery and IDs (`tools/patch_validation.py::find_locator_calls`)
+
+The test file is parsed with tree-sitter's TypeScript grammar. Every
+`call_expression` whose callee is a `member_expression` and whose property name
+is in `ALLOWED_LOCATOR_METHODS` becomes a `LocatableCall` with:
+
+* `locator_call_id = "L{line}C{column}"` of the call's **start position**, both
+  1-based (`str(start_point[0] + 1)`, `str(start_point[1] + 1)`), e.g.
+  `L11C11` for `page.getByTestId("login-username")` in the fixture's
+  `tests/auth.spec.ts`;
+* `start_byte` / `end_byte` of the call and its `source_text`.
+
+Because the ID is only the *start* position, every call in one chain shares it
+(`page.getByRole("a").filter({...})` and its inner `page.getByRole("a")` both
+start at the same character). The visitor is pre-order and
+`resolve_locator_call` returns the first match, so an ID always resolves to the
+**outermost allowlisted call in the chain**; replacing it replaces the whole
+chain up to that call. IDs are derived from the pristine file, which is why the
+workspace is reset before every candidate (§8.3).
+
+### 8.2 Replacement validation (`validate_new_locator_expression`)
+
+The proposed expression is wrapped as `(<expr>);`, parsed, rejected if the tree
+`has_error`, and the first statement's parenthesised expression is validated by
+`_validate_call_chain`, recursing down the receiver chain:
+
+| Method(s) | Accepted arguments |
+|---|---|
+| `getByTestId`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`, `locator` | exactly one string literal (quoted string, or template string with no `${}`) |
+| `getByRole` | a string literal, optionally followed by one object literal |
+| `filter` | exactly one object literal |
+| `nth` | exactly one numeric literal |
+| `first`, `last` | no arguments |
+| anything else (`click`, `evaluate`, `eval`, …) | rejected: `method '<name>' is not allowlisted` |
+
+Object-literal rule (`_validate_safe_object_literal`): every `pair`'s **value**
+must be a string, number, `true`, `false`, `null`, a substitution-free template
+string, a regex literal, a nested safe object, or an array of safe values.
+Calls, identifiers and nested locators as values are rejected. Option **keys**
+are not restricted.
+
+The chain's root must be an identifier or a bare call. `await …`,
+`this.page…` and member-expression roots are rejected.
+
+**Known gaps in this validator (all reproduced by calling it directly; see
+§11.2 and §14):** the root identifier is not required to be `page`; only the
+first statement of the wrapped input is examined; and object-literal members
+that are not `pair`s (spread, shorthand, getters/methods) are skipped, with
+computed keys unchecked.
+
+### 8.3 Patch application (`contracts.apply_patch` via `SandboxedToolBelt.apply_patch`)
+
+1. `PatchWorkspace.reset(test_file)` copies the **real** test file over its copy
+   in the scratch directory, so each candidate starts from pristine text.
+2. `validate_patch(source, id, expr)` = resolve the ID (else
+   `locator_call_id '<id>' not found (file may have changed)`), then §8.2.
+3. On success the source is spliced by byte range:
+   `source[:start] + expr + source[end:]`, written to the scratch copy.
+4. The belt replaces the helper's diff with `PatchWorkspace.diff()`, which uses
+   `a/<rel>` and `b/<rel>` headers relative to the app root.
+
+The user's file is only ever read.
+
+### 8.4 Retry policy (`orchestrator/transitions.py`)
+
+* Keep at most **3** candidates per diagnosis, in the model's order.
+* A candidate "fails" if validation rejects it **or** verification returns
+  `fail` or `flaky`.
+* After the last candidate fails, run **one** re-diagnosis (same evidence, plus a
+  prompt note that earlier candidates failed; the candidate list is cleared).
+* After that, reject: `exhausted N candidate(s) and M re-diagnosis pass(es)
+  without a verified fix`.
+
+Worst case is therefore 2 diagnosis calls, up to 6 repair proposals, and up to
+6 verifications.
+
+### 8.5 Verification semantics (`contracts.run_verification`)
+
+For each of `reps` runs the sandbox executes the patched file filtered by the
+regex-escaped title; exit code 0 = pass. `pass` requires **all** reps to pass,
+`fail` means all failed, otherwise `flaky`. Flaky is treated exactly like fail by
+the state machine. Reps run sequentially and do not stop early.
+
+### 8.6 Evidence and component-source resolution
+
+`collect_failure_evidence` is described in §5.1 step 4. Component-source
+resolution (`tools/component_source.py`) is purely textual:
+
+* `getByTestId("x")` → look for `data-testid="x"` (exact), or a
+  `` data-testid={`prefix${…}`} `` template whose static prefix is a prefix of `x`.
+* `getByRole(…, { name: "n" })`, `getByText/Label/Placeholder/AltText/Title("n")`
+  → substring match of `n` on a line.
+* Searches `*.tsx` under the configured root, returns the matching line ±3 lines.
+* All locator calls in the test file are resolved (not only the failing one),
+  formatted as `# <id>: <call text>` / `# <file>:<lines>` / snippet, and capped at
+  6000 characters.
+
+**Consequence worth knowing (potential, by code reading):** resolution searches
+for the value the *test currently uses*. After a `data-testid` rename, the stale
+value no longer exists in the source, so the failing locator typically resolves
+to nothing and contributes no context; locators that still match do. The
+diagnosis prompt lists test source verbatim and never otherwise states the
+`L<line>C<col>` ID scheme, so the `# <id>:` header lines in this context block
+are the only place IDs appear. How reliably a real model derives the right ID
+from that is **Unknown** (this repository's tests use fakes; the CI end-to-end
+test uses a scripted diagnoser that computes the ID itself).
+
+### 8.7 Prompts (`groq_diagnoser.py`)
+
+Diagnosis prompt = instructions + test file path + title + error message + stack
+trace + full test source + optional component context + optional re-diagnosis
+note + "report `repairable=false`" guidance. Repair prompt = test title, error,
+candidate ID and reasoning, optional component context, and the allowlist and
+literal-only rules. All evidence text is interpolated unescaped into the prompt.
+
+### 8.8 Evaluation logic (`eval/`)
+
+* **Mutations** (`mutations.py`): `ATTRIBUTE_RENAME` (regex-replaces exactly one
+  `data-testid="…"`; refuses 0 or >1 matches) and `ELEMENT_REMOVAL` (strips the
+  attribute). DOM-restructure and sibling-reorder are not implemented.
+* **Scenarios** (`benchmark.BENCHMARK_SCENARIOS`, 4): rename `login-username`,
+  rename `login-submit` (both in `auth.spec.ts`, test "logs in with valid
+  credentials and lands on the tasks page"), rename `task-form-submit`, and
+  remove `task-title-input` (the last two in `task-form.spec.ts`, test "creates
+  a new task and lands back on the list with it visible").
+* **Runner** (`runner.py`): per model and scenario, copies the whole fixture app,
+  applies the mutation to the copy's `frontend/src`, builds a belt on the copy and
+  runs a `Driver` (no logger, no probe). Setup, mutation and `SandboxError`
+  failures are recorded per scenario and excluded from metrics.
+* **Metrics** (`metrics.py::compute_metrics`): `success_rate`,
+  `false_repair_rate` (among successes; a success on `ELEMENT_REMOVAL` is always
+  false; otherwise false unless the applied expression **contains**
+  `correct_repair_testid`), `correct_rejection_rate` (only for removal scenarios),
+  `candidates_tried_per_success`, `re_diagnosis_rate`, `total_cost_usd`,
+  `mean_latency_ms`.
+
+Caveats on these metrics are in §14.

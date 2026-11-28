@@ -18,6 +18,8 @@
 1. [Project overview](#1-project-overview)
 2. [Technology stack](#2-technology-stack)
 3. [Project structure](#3-project-structure)
+4. [System architecture](#4-system-architecture)
+5. [Core execution flows](#5-core-execution-flows)
 
 ---
 
@@ -162,3 +164,218 @@ performs the I/O (tool call or LLM call), wraps the result in an event, calls
 `transition`, and repeats until the state is terminal. Under `src/`,
 `config.py` is the only module that reads environment variables (the
 standalone `scripts/smoke_test_groq_diagnoser.py` also reads two directly).
+
+---
+
+## 4. System architecture
+
+`play-agent` is a single-process Python CLI. It has no server, no queue and no
+background workers; concurrency is limited to one helper thread used for the
+sandbox exec timeout (§9). External effects are confined to four boundaries:
+the host filesystem (read-only except for the output directory, the SQLite
+file and the log file), the Docker daemon, Groq's HTTPS API, and — inside the
+container — the app under test.
+
+### 4.1 Components
+
+```mermaid
+flowchart LR
+    CLI["cli/main.py<br/>repair command"] --> CFG["config.py<br/>Config.from_env"]
+    CLI --> DRV["orchestrator/driver.py<br/>Driver.run"]
+    DRV --> TR["orchestrator/transitions.py<br/>transition(state, event)"]
+    DRV --> DIAG["orchestrator/groq_diagnoser.py<br/>GroqDiagnoser"]
+    DRV --> BELT["tools/sandboxed_tool_belt.py<br/>SandboxedToolBelt"]
+    DRV --> STORE["store/store.py<br/>SQLite"]
+    DRV --> LOG["observability/logging.py<br/>JSON-lines log"]
+    DIAG --> GROQ[("Groq API")]
+    BELT --> CON["tools/contracts.py<br/>evidence / patch / verify"]
+    BELT --> WS["tools/workspace.py<br/>scratch copy of app"]
+    BELT --> SB["sandbox/container.py<br/>Docker container"]
+    CON --> PV["tools/patch_validation.py<br/>tree-sitter + allowlist"]
+    BELT --> CS["tools/component_source.py"]
+    SB --> DOCKER[("Docker daemon")]
+    CLI --> REP["report.py<br/>report.md + repair.diff"]
+```
+
+| Component | Responsibility | Talks to |
+|---|---|---|
+| `cli.main.repair` | Parses args, builds every object, maps outcome to exit code | everything below |
+| `Driver` | The only place pure state logic meets I/O; runs the loop and persists | `transition`, `GroqDiagnoser`, `ToolBelt`, `Store`, `RunLogger` |
+| `transition` | Pure retry policy: candidate order, one re-diagnosis, reject | none |
+| `GroqDiagnoser` | Builds prompts, forces a tool call, parses the structured reply, estimates cost | Groq SDK |
+| `SandboxedToolBelt` | Owns one `PatchWorkspace` + one `Sandbox` per run; implements the three driver tools plus the optional DOM probe | `contracts`, `workspace`, `container` |
+| `contracts` | Free functions: `collect_failure_evidence`, `apply_patch`, `run_verification`, `probe_live_dom` | `patch_validation`, a `SandboxExecutor` |
+| `patch_validation` | Finds locator calls, assigns stable IDs, validates replacements | tree-sitter |
+| `PatchWorkspace` | Scratch copy of the app; resets the target file before each candidate; produces the diff | filesystem |
+| `Sandbox` | Container lifecycle and `exec_run` | Docker SDK |
+| `Store` | `runs` and `attempts` tables | `sqlite3` |
+| `RunLogger` | Append-only JSON-lines events, redacted | filesystem |
+
+**Design pattern: functional core, imperative shell.** `states.py` and
+`transitions.py` are immutable data plus a pure function; `Driver` is the shell.
+`Driver` depends on two `typing.Protocol`s (`Diagnoser`, `ToolBelt`), which is
+how `tests/test_driver.py` runs the whole loop against fakes.
+
+### 4.2 State machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> COLLECTING_EVIDENCE
+    COLLECTING_EVIDENCE --> DIAGNOSING: EvidenceCollected
+    DIAGNOSING --> REJECTED: no candidates
+    DIAGNOSING --> PROPOSING_REPAIR: candidates (max 3 kept)
+    PROPOSING_REPAIR --> VALIDATING_PROPOSAL: RepairProposed
+    VALIDATING_PROPOSAL --> APPLYING_PATCH: valid
+    VALIDATING_PROPOSAL --> PROPOSING_REPAIR: invalid, next candidate
+    VALIDATING_PROPOSAL --> DIAGNOSING: invalid, no candidates left, re-diagnosis unused
+    VALIDATING_PROPOSAL --> REJECTED: invalid, nothing left
+    APPLYING_PATCH --> VERIFYING: PatchApplied
+    VERIFYING --> SUCCEEDED: outcome pass
+    VERIFYING --> PROPOSING_REPAIR: fail or flaky, next candidate
+    VERIFYING --> DIAGNOSING: fail or flaky, no candidates left, re-diagnosis unused
+    VERIFYING --> REJECTED: fail or flaky, nothing left
+    SUCCEEDED --> [*]
+    REJECTED --> [*]
+    FAILED --> [*]
+```
+
+`FAILED` is **not** reachable through `transition()`. Only `Driver` sets it,
+when a step raises `ToolError` or `DiagnoserError` (§10). The two policy
+constants live in `transitions.py`: `MAX_CANDIDATES_PER_DIAGNOSIS = 3` and
+`MAX_RE_DIAGNOSIS_PASSES = 1`. `APPLYING_PATCH -> PatchApplied(applied=False)`
+is defined in `transitions.py`, but `Driver` always emits `applied=True` for that
+phase, so the branch is unreachable in production (it is exercised only by
+`tests/test_transitions.py`).
+
+`REJECTED` means "diagnosed as not repairable, or every candidate and the one
+re-diagnosis failed". `FAILED` means "the run could not finish".
+
+---
+
+## 5. Core execution flows
+
+### 5.1 `play-agent repair <test-file> "<title>"` end to end
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant C as cli.main.repair
+    participant D as Driver
+    participant B as SandboxedToolBelt
+    participant G as GroqDiagnoser
+    participant S as Sandbox (Docker)
+    participant DB as Store (SQLite)
+
+    U->>C: test file, title, --reps, --probe-dom
+    C->>C: Config.from_env()
+    C->>B: enter (copy app to scratch dir, start container)
+    C->>D: run(test_file, title)
+    D->>DB: create_run
+    D->>B: collect_failure_evidence (reads results.json on host)
+    D->>G: diagnose_with_usage (forced report_diagnosis tool call)
+    G-->>D: up to 3 candidates (locator_call_id + reasoning)
+    loop each candidate
+        D->>G: propose_repair (forced report_repair_expression)
+        G-->>D: new locator expression
+        D->>B: apply_patch (reset, validate, write in scratch copy)
+        alt rejected by validation
+            B-->>D: applied=false, reason
+        else accepted
+            B-->>D: applied=true, diff
+            D->>B: run_verification
+            loop reps
+                B->>S: npx playwright test file --grep title
+                S-->>B: exit code, output
+            end
+            B-->>D: pass / fail / flaky
+            D->>DB: create_attempt + update verification
+        end
+    end
+    D->>DB: update_run_state (terminal)
+    D-->>C: DriverResult
+    C->>C: write report.md and repair.diff
+    C-->>U: exit 0 only if SUCCEEDED
+```
+
+Step by step, with the data that moves:
+
+1. **Configuration** (`config.py::Config.from_env`). `PLAY_AGENT_GROQ_API_KEY`,
+   `PLAY_AGENT_APP_PATH` and `PLAY_AGENT_APP_HOST` are required; a missing one
+   prints `Configuration error: ...` and exits 1. `PLAY_AGENT_APP_PORT` must be
+   an integer (default `3000`).
+2. **Assembly** (`cli/main.py`). Builds `SandboxConfig`, opens the `Store`
+   (creating the schema), constructs `GroqDiagnoser`, opens a `RunLogger` on the
+   log file with the placeholder run id `"pending"`, and enters
+   `SandboxedToolBelt`. Entering the belt copies the entire app directory into a
+   temp dir (`PatchWorkspace`, ignoring `.git`, `test-results`,
+   `playwright-report`, `__pycache__`; `node_modules` **is** copied) and starts a
+   container that mounts *that copy* at `/app`. A `SandboxError` here prints
+   `Sandbox error: ...` and exits 1.
+3. **Run start** (`Driver.run`). Mints a `uuid4` run id, tells the logger, and
+   inserts a `runs` row whose `test_identifier` is `"<test_file>::<title>"`.
+4. **COLLECTING_EVIDENCE.** `contracts.collect_failure_evidence` reads the
+   Playwright JSON report **on the host** (default
+   `<nearest ancestor containing playwright.config.*>/test-results/results.json`),
+   locates the test by spec-file *basename* and exact title, prefers the last
+   non-passed result, strips ANSI escapes, and returns a frozen
+   `FailureEvidence`. If `PLAY_AGENT_COMPONENT_SRC_ROOT` is set the belt also
+   attaches `component_source_context`: every locator call in the test file is
+   resolved against the component source and the snippets are concatenated, capped
+   at 6000 characters with an explicit "further matches omitted" marker. The
+   evidence is stored in `RunState.evidence` as `evidence.__dict__`.
+5. **DIAGNOSING.** The driver rehydrates `FailureEvidence(**state.evidence)`,
+   reads the real test file, and calls `diagnose_with_usage`. The prompt contains
+   file path, title, error, stack trace, full test source, optional component
+   context, and (on the re-diagnosis pass only) a note that earlier candidates
+   failed. The model is forced to call `report_diagnosis`. `repairable=false`, or
+   an empty list, yields zero candidates → `REJECTED` ("diagnosis reported no
+   repairable candidates"). Otherwise candidates are ranked 1..n in reply order
+   and `transition` keeps the first three. The `TokenUsage` of this call is held
+   in `Driver._pending_usage`.
+6. **PROPOSING_REPAIR.** `propose_repair` forces a `report_repair_expression`
+   call and returns one expression string, stored on the current candidate.
+7. **VALIDATING_PROPOSAL.** Despite the name, this phase calls
+   `ToolBelt.apply_patch`, which *validates and applies*: the belt first
+   `reset`s the scratch copy of the test file from the real file, then
+   `validate_patch` checks the target ID and the new expression (§8), then the
+   expression is spliced into the scratch copy by byte offsets and a unified diff
+   (paths `a/<rel>` / `b/<rel>`) is produced. The result is also logged as a
+   `diagnosis` line with `passed_validation`. If `--probe-dom` is set and the
+   patch applied, an advisory DOM probe runs and is logged only.
+8. **APPLYING_PATCH.** A bookkeeping step: the driver emits
+   `PatchApplied(applied=True)` and increments `attempts_made`. No I/O.
+9. **VERIFYING.** `run_verification` runs, inside the container with
+   `cwd=/app`, `npx playwright test <path relative to app root> --grep <regex-escaped title>`
+   `reps` times (default 3, from `--reps`). Exit code 0 counts as pass. All pass →
+   `pass`; all fail → `fail`; mixed → `flaky`. The driver persists an `attempts`
+   row (candidate rank, locator id, expression, token usage, verification outcome,
+   reps, duration) and feeds the outcome to `transition`.
+10. **After a failed candidate**, `transition` moves to the next candidate, or —
+    once — back to `DIAGNOSING` with the candidate list cleared and
+    `re_diagnosis_count` incremented, or to `REJECTED`.
+11. **Terminal state.** `update_run_state` records `final_state`,
+    `rejection_reason` and `updated_at`; the logger writes `run_completed`.
+    On success `DriverResult.diff` / `applied_expression` come from
+    `Driver._last_applied`, i.e. the *most recently applied* patch (correct because
+    candidates are tried one at a time and the loop stops at the first pass).
+12. **Deliverables** (`report.py::write_run_artifacts`). Writes
+    `<output_dir>/<run_id>/report.md` and, only when the run succeeded and a diff
+    exists, `repair.diff`. The CLI prints the outcome and exits **0 only for
+    `SUCCEEDED`**; `REJECTED`, `FAILED`, configuration and sandbox errors exit 1.
+
+### 5.2 `play-agent eval adversarial`
+
+Runs `eval/adversarial.run_adversarial_suite()` (no Docker, no API key) and
+prints an attack → blocked → layer table; exit 1 if any attack is not blocked.
+It feeds attacker-chosen *expressions* to the validation layer; it does **not**
+test whether injected page content can steer a real model (stated in the
+command's own docstring).
+
+### 5.3 `play-agent eval benchmark`
+
+For each model in `--model` (repeatable) and each scenario in
+`eval/benchmark.BENCHMARK_SCENARIOS`, `eval/runner.py` copies the fixture app,
+applies a mutation (`eval/mutations.py`) to the copy's frontend source, and runs
+the real pipeline against it; `eval/metrics.py` aggregates results and
+`eval/formatting.py` prints a comparison. See §14 for an important caveat about
+where the benchmark gets its failing report.

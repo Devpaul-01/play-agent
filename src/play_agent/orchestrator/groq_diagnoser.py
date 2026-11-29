@@ -29,8 +29,8 @@ from play_agent.orchestrator.states import Candidate
 from play_agent.tools.contracts import FailureEvidence
 
 _PRICING_USD_PER_MILLION_TOKENS = {
-    "prompt": 0.59,
-    "completion": 0.79,
+    "prompt": 0.15,
+    "completion": 0.60,
 }
 
 

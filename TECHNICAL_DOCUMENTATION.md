@@ -25,6 +25,8 @@
 8. [Core business logic](#8-core-business-logic)
 9. [Background processing and concurrency](#9-background-processing-and-concurrency)
 10. [Error handling and reliability](#10-error-handling-and-reliability)
+11. [Security](#11-security)
+12. [Configuration and deployment](#12-configuration-and-deployment)
 
 ---
 
@@ -875,3 +877,98 @@ calls the sandbox, because `all([])` is true; the CLI option has no minimum.
 There is no recovery or resume. After a crash, the `runs` row may remain with a
 NULL `final_state`, and the scratch directory may remain in the OS temp
 location. Re-running starts from scratch.
+
+---
+
+## 11. Security
+
+### 11.1 Threat model implied by the code
+
+`play-agent` is a local developer tool: there is no authentication or
+authorisation layer, no listener, and no multi-user concept. The meaningful
+trust boundary is between **untrusted text** and **code that gets executed**.
+
+* **Untrusted inputs to the model:** the Playwright error message and stack
+  trace, the full test source, and component source text. All are interpolated
+  into prompts without escaping (§8.7). Page content can reach the model
+  indirectly through error messages (e.g. element text in a failure).
+* **What the model controls:** only the *ID* of a locator call and the text of a
+  replacement expression. That text is written into a test file that is then
+  **executed by Playwright inside the sandbox**, and (with `--probe-dom`) passed
+  to `new Function(...)` inside the sandbox by `probe_dom.js`.
+* **Mitigation layers, in order:** forced single-function tool calls →
+  tree-sitter allowlist validation (§8.2) → execution only inside a Docker
+  container → repeated verification → a human reviews `repair.diff` before it
+  touches the real repository.
+
+### 11.2 Validator assessment (the layer most security claims rest on)
+
+Confirmed by calling `validate_new_locator_expression` directly:
+
+| Input (shape) | Result | Expected by design? |
+|---|---|---|
+| `page.evaluate("1")`, `…getByText("a").click()`, `await …`, `this.page…` | rejected | yes |
+| call or nested locator as an option value | rejected | yes |
+| `page.getByText("a")); foo(); expect(page.getByText("b")` (extra statements) | **accepted** | no — only the first statement is checked |
+| `page.getByRole("button", { [foo()]: "x" })` (computed key) | **accepted** | no — keys are not validated |
+| `page.getByRole("button", { ...x })`, `{ name }`, `{ get name() {…} }` | **accepted** | no — non-`pair` members are skipped |
+| `evil.getByText("a")`, bare `getByText("a")` | **accepted** | questionable — root identifier is not pinned to `page` |
+
+Because `apply_patch` writes the **raw** `new_locator_expression` (not the parsed
+first statement) into the test file, an accepted multi-statement string can place
+extra code in the patched test when the surrounding source supplies matching
+parentheses (e.g. inside `expect(...)`). Whether a given model output can
+actually exploit this was **not** demonstrated; the validator-level acceptance is
+what was confirmed. The adversarial suite (`eval/adversarial.py`, 6 scenarios)
+does not include any of these shapes, and its `expected_blocking_layer` field is
+**never compared** with where an attack was actually blocked — a scenario passes
+if it is blocked for any reason.
+
+Impact is bounded by the sandbox (§11.3) and by the verify-then-human-review
+flow, but the stated property that the model can emit only a narrow set of
+locator expressions does not currently hold.
+
+### 11.3 Sandbox
+
+`Sandbox._start` creates one container per run with: `cap_drop=["ALL"]`,
+`security_opt=["no-new-privileges"]`, `nano_cpus` = 2 CPUs, `mem_limit="2g"`,
+`tty`/`stdin_open`, label `play-agent-run-id`, working dir `/app`, and
+**only** `APP_UNDER_TEST_URL` in its environment (the Groq key is never passed in
+— confirmed by reading the `environment=` argument). Mounts: the **scratch copy
+of the app** at `/app` (rw) and a fresh temp directory at `/output` (rw). The
+user's real checkout is not mounted.
+
+Deviations from what the module docstring promises:
+
+| Docstring (Sec10) | Code |
+|---|---|
+| "mounts restricted to the test file path and the Playwright output directory" | the whole app copy is mounted, including `node_modules` and any `.env`-style files inside the app directory |
+| "network egress restricted to the app-under-test host" | `network_mode="bridge"` with `host.docker.internal → host-gateway`; **no egress filtering**, so the container can reach the internet and the Docker host |
+| (not stated) | no read-only root filesystem, no PID limit, default seccomp/AppArmor profile; the user inside the container is whatever the image defines (**Unknown** for custom images) |
+
+Teardown removes the container with `force=True`; the Docker daemon access the
+tool requires is itself highly privileged on the host.
+
+### 11.4 Secrets and data handling
+
+* **Secrets management.** The only secret is `PLAY_AGENT_GROQ_API_KEY`, read
+  from the process environment by `Config.from_env` and passed only to the Groq
+  client constructor (`cli/main.py`, `cli/evaluate.py`). It is not logged,
+  written to the DB, or forwarded to the container. The key is a plain
+  dataclass field, so printing a `Config` would reveal it; nothing in `src/` does.
+  The CLI does **not** load `.env` files.
+* **Data sent to a third party.** The test file's full source, the error
+  message, stack trace and matched component source are sent to Groq's API.
+* **Logging and redaction.** `observability/redaction.py` is a *size and noise*
+  control, not a secret scanner: it replaces known bulky fields (`stack_trace`,
+  `logs`, `source`, `diff`, …) and any string over 200 characters with a
+  reference descriptor. `RunLogger.diagnosis(...)` is explicitly **not
+  redacted**, so the model request/response summaries — which can carry error
+  text and component source — are written to the log verbatim. The log file is
+  plain text, appended, created with default permissions, in the working
+  directory by default, with no rotation.
+* **Input validation outside the validator.** `TEST_TITLE` is regex-escaped
+  before being used in `--grep`; commands are passed to Docker as argument
+  lists (no shell); file paths are required to resolve inside the app root
+  (`ToolError` otherwise). The DOM probe passes its parameters as a single JSON
+  argument to `node -e`.

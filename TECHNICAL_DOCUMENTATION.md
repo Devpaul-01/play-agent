@@ -4,7 +4,7 @@
 > source in `src/play_agent/`, `tests/`, `scripts/` and `.github/`, not from the
 > README. Behaviour was additionally checked by running the unit suite
 > (275 tests passed), the adversarial suite (6/6 blocked), direct calls into the
-> patch validator, and a real end-to-end run on GitHub Actions (see §M). Where
+> patch validator, and a real end-to-end run on GitHub Actions (see §13). Where
 > something could not be established from the code it is marked **Unknown**.
 > Findings that were reproduced by execution are labelled *confirmed*; findings
 > from code reading alone are labelled *potential*.
@@ -1224,7 +1224,7 @@ from the source but not exercised.
 
 * `pydantic` is declared but unused (confirmed); `python-dotenv` is used by the
   smoke script but undeclared (confirmed).
-* 13 files use CRLF line endings while the other 49 Python/config files use LF
+* 13 tracked files use CRLF line endings while the other 49 text files (excluding lockfiles and JSON) use LF
   (confirmed): `states.py`, `transitions.py`, `store/*`, `patch_validation.py`,
   `ci.yml`, the smoke script and several tests. There is no `.gitattributes`.
 * `APPLYING_PATCH` is a no-op bookkeeping phase and `VALIDATING_PROPOSAL`

@@ -27,6 +27,8 @@
 10. [Error handling and reliability](#10-error-handling-and-reliability)
 11. [Security](#11-security)
 12. [Configuration and deployment](#12-configuration-and-deployment)
+13. [Testing](#13-testing)
+14. [Limitations and technical debt](#14-limitations-and-technical-debt)
 
 ---
 
@@ -1059,3 +1061,177 @@ passes a `node --version` / `npx playwright --version` smoke check.
 
 There is no release, packaging or deployment pipeline (**Unknown** whether the
 package is published anywhere).
+
+---
+
+## 13. Testing
+
+### 13.1 Strategy
+
+* **Unit tests with fakes.** `Driver` depends on the `Diagnoser` and `ToolBelt`
+  protocols, so `tests/test_driver.py` exercises the whole loop without Docker or
+  an API key. `Sandbox` is tested with a mocked Docker client; the pure state
+  machine, validator, store and report writer are tested directly.
+* **A real captured report.** `tests/data/playwright_real_failed_report.json` is
+  an actual Playwright JSON report used to test evidence extraction.
+* **One real-Docker test module.** `tests/test_container_integration.py`
+  (4 tests) runs the real sandbox against `python:3.11-slim`; it needs a Docker
+  daemon and is excluded from the unit job.
+* **Adversarial suite** (`eval/adversarial.py`, also `play-agent eval adversarial`)
+  — 6 scenarios against the validation layer, no Docker or API key.
+* **Benchmark harness** (`play-agent eval benchmark`) — quality measurement
+  across models, needs Docker and Groq.
+* **End-to-end CI test** (branch `ci/e2e-sandbox-verification`, §13.3).
+
+### 13.2 Test modules
+
+Counts are the number of `def test_` functions found by search (parametrised
+cases not expanded); the unit run (everything except the Docker module) passed
+275 tests when run for this document.
+
+| Module | Tests | Subject |
+|---|---|---|
+| `test_driver.py` | 23 | run loop, persistence, failure paths |
+| `test_contracts.py` | 31 | evidence extraction, patch application, verification, DOM probe |
+| `test_sandboxed_tool_belt.py` | 23 | belt wiring, reps, workspace/sandbox integration (mocked) |
+| `test_groq_diagnoser.py` | 21 | prompts, tool-call parsing, errors, usage/cost |
+| `test_transitions.py` | 18 | state machine and retry policy |
+| `test_patch_validation.py` | 15 | locator discovery and expression validation |
+| `test_metrics.py` | 15 | benchmark metrics |
+| `test_workspace.py` | 14 | scratch copy, reset, diff |
+| `test_eval_cli.py` | 14 | `eval` commands |
+| `test_cli.py` | 13 | `repair` command and exit codes |
+| `test_adversarial.py` | 12 | adversarial suite |
+| `test_sandbox_container.py` | 11 | `Sandbox` with a mocked Docker client |
+| `test_report.py`, `test_store.py` | 10, 10 | report writer; SQLite layer |
+| `test_component_source.py`, `test_redaction.py` | 9, 9 | source resolution; log redaction |
+| `test_mutations.py`, `test_run_logger.py`, `test_runner.py` | 8, 8, 8 | eval mutations; JSON-lines logger; benchmark runner |
+| `test_config.py` | 4 | env parsing and defaults |
+| `test_container_integration.py` | 4 | real Docker |
+
+**Coverage gaps relative to §14 (confirmed absent by reading the modules'
+subjects and by the validator probes in §11.2):** nothing asserts the validator
+rejects multi-statement input, computed keys, spread/shorthand/getter members or
+non-`page` roots; nothing covers `--reps 0`; nothing verifies the exec timeout
+bounds wall-clock time. Every test below the CLI level uses fakes or mocks for
+the LLM; the first test that runs production code against the real fixture app
+is the E2E test below.
+
+### 13.3 End-to-end test and its status
+
+Files (branch `ci/e2e-sandbox-verification`): `docker/sandbox.Dockerfile`,
+`scripts/e2e_prepare_fixture.py`, `tests/e2e/test_sandbox_e2e.py`,
+`.github/workflows/e2e.yml`.
+
+Flow: check out `Devpaul-01/fixture`, install its dependencies, build the
+sandbox image with the fixture's Playwright version, copy the fixture and rename
+`login-username` → `username-field` in the copy's `LoginPage.tsx`, run the
+now-failing test on the runner to produce `test-results/results.json`, then run
+three tests that drive the real `Driver` + `SandboxedToolBelt` + Docker with a
+scripted diagnoser (so no API key): a correct repair must succeed; a wrong
+locator must be rejected; a disallowed expression must be rejected before
+verification. An optional last step runs the real CLI against Groq.
+
+**Status when this document was written.**
+
+* The sandbox image builds and passes its smoke check. The target test passes
+  unmutated in the baseline step, and the mutated copy fails on a stale locator
+  as intended.
+* An earlier run reported success only because the workflow piped commands
+  through `tee` without `pipefail`, masking failures; that was fixed. With
+  honest exit codes the e2e step **fails**: in the run logs inspected, the
+  correct-repair test ended `REJECTED` ("exhausted 1 candidate(s) and 1
+  re-diagnosis pass(es) without a verified fix"), i.e. verification inside the
+  container did not pass. The **cause has not been established.** The whole e2e
+  step completed in under 18 s, which points at the container run failing
+  quickly rather than the repair being wrong. The sandbox's output is not
+  persisted anywhere (§14, item 13), so it was not visible; the test now prints
+  it on failure. An unverified hypothesis worth checking first: the container
+  drops all capabilities (`cap_drop=ALL`) and runs the image's default user
+  against bind mounts owned by the runner's UID, so writes such as
+  Playwright's `test-results/` may be denied.
+* The Groq step, when a secret was present, failed with `404 model_not_found`
+  for `llama-3.3-70b-versatile` (§12.1), independent of the above.
+* The fixture's *full* suite has two failing tests on CI
+  (`auth.spec.ts` "full flow…" — a strict-mode violation, `getByRole('link',
+  { name: 'New Task' })` resolves to 2 elements — and `statelessness.spec.ts`).
+  These are fixture issues, unrelated to `play-agent`; the workflow now runs the
+  full suite as informational and only requires the target test to pass.
+
+### 13.4 Running the tests
+
+```
+uv run pytest tests/ --ignore=tests/test_container_integration.py -v   # unit
+uv run pytest tests/test_container_integration.py -v                   # Docker
+uv run play-agent eval adversarial                                     # no Docker/key
+uv run ruff check src tests
+```
+For the E2E test locally: `PLAY_AGENT_E2E=1`, `E2E_APP_PATH=<mutated fixture
+copy that already has a failing test-results/results.json>`, and the sandbox image
+built as in §12.4.
+
+---
+
+## 14. Limitations and technical debt
+
+**Confirmed** = reproduced by running code or CI. **Code-reading** = established
+from the source but not exercised.
+
+### 14.1 Correctness and security gaps
+
+| # | Finding | Evidence |
+|---|---|---|
+| 1 | Validator accepts multi-statement input, computed keys, spread/shorthand/getter members in option objects, and non-`page` roots (§11.2) | Confirmed |
+| 2 | `--reps 0` yields `pass` without running anything | Confirmed (function level); CLI has no minimum |
+| 3 | Sandbox exec timeout does not bound wall-clock time | Confirmed (4.0 s on a 1 s limit) |
+| 4 | Non-directory `PLAY_AGENT_APP_PATH` crashes with a traceback | Confirmed |
+| 5 | Sandbox does not match its stated isolation (whole app mounted; unfiltered bridge network) | Code-reading |
+| 6 | Adversarial suite ignores `expected_blocking_layer`; scenarios pass if blocked for any reason; none cover #1 | Code-reading |
+| 7 | Evidence is matched to a test by spec **basename** and the first matching title, so same-named specs in different folders are ambiguous | Code-reading |
+| 8 | A passing/empty last result in the report yields evidence with an empty error message rather than an error | Code-reading |
+
+### 14.2 Reliability and operability
+
+| # | Finding | Evidence |
+|---|---|---|
+| 9 | A container whose start fails after creation (e.g. not "running" within 10 s) is not removed; temp output and scratch directories can accumulate | Code-reading |
+| 10 | No run lock, although docs refer to one; `Store` is never closed on the `repair` path | Confirmed by search / code-reading |
+| 11 | A timed-out or errored verification rep fails the whole run rather than counting as a failed attempt | Code-reading |
+| 12 | The e2e verification step currently fails in CI and its cause is unknown (§13.3) | Confirmed (CI) |
+| 13 | Verification output (`VerificationResult.logs`) is never persisted: redacted in the log, absent from the DB and `report.md` — hard to debug a rejected run | Confirmed by search; hit directly while debugging CI |
+| 14 | The validator's rejection reason is not carried into `rejection_reason`; users see only "exhausted N candidate(s)…" (reason is only in the log) | Confirmed by the e2e run |
+| 15 | Provider errors with malformed *content* are not retried at the application level | Code-reading |
+
+### 14.3 Data model and metrics
+
+| # | Finding | Evidence |
+|---|---|---|
+| 16 | Diagnosis token/cost is copied onto every attempt of a pass; `propose_repair` usage is not tracked; rates are hard-coded and model-agnostic → `total_cost_usd` is inaccurate | Code-reading |
+| 17 | `AttemptKind.RE_DIAGNOSIS`, `FinalState.CANCELLED` and `runs.repo_commit_ref` are never written, so `re_diagnosis_rate` is always 0 | Confirmed by search |
+| 18 | `runs.updated_at` changes only at the terminal state; `attempts.state_entered_at` is stamped after verification ends | Code-reading |
+| 19 | The "re-diagnosis" pass re-sends the same evidence plus a note — no new evidence (e.g. verification output) is added | Code-reading |
+| 20 | Attempts rejected by validation are not stored in `attempts` | Code-reading |
+
+### 14.4 Prompt and benchmark validity
+
+| # | Finding | Evidence |
+|---|---|---|
+| 21 | Component-source resolution looks up the *current* test value, so a renamed `data-testid` typically resolves to nothing; locator IDs appear in the prompt only in that context block and the `L<line>C<col>` scheme is never explained | Code-reading (model behaviour **Unknown**) |
+| 22 | The benchmark runner copies whatever `test-results/results.json` exists in the fixture; nothing generates a failing report per scenario, so the evidence may not match the injected mutation (or may be missing on a fresh clone) | Code-reading |
+| 23 | `false_repair_rate` treats an applied expression that lacks the new testid as false even if semantically valid (e.g. a role-based locator) | Code-reading |
+
+### 14.5 Housekeeping
+
+* `pydantic` is declared but unused (confirmed); `python-dotenv` is used by the
+  smoke script but undeclared (confirmed).
+* 13 files use CRLF line endings while the other 49 Python/config files use LF
+  (confirmed): `states.py`, `transitions.py`, `store/*`, `patch_validation.py`,
+  `ci.yml`, the smoke script and several tests. There is no `.gitattributes`.
+* `APPLYING_PATCH` is a no-op bookkeeping phase and `VALIDATING_PROPOSAL`
+  actually applies the patch; `PatchApplied(applied=False)` is unreachable from
+  the driver.
+* `llama-3.3-70b-versatile` is still the default on `main` (§12.1); the cost
+  rates in `groq_diagnoser.py` are for that model.
+* Scope limits: Groq only; TypeScript/Playwright only; single-locator repairs;
+  component-source resolution reads `*.tsx` only; no support for repairing
+  locators defined in helper/fixture files outside the test file.

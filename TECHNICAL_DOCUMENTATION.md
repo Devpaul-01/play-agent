@@ -972,3 +972,90 @@ tool requires is itself highly privileged on the host.
   lists (no shell); file paths are required to resolve inside the app root
   (`ToolError` otherwise). The DOM probe passes its parameters as a single JSON
   argument to `node -e`.
+
+---
+
+## 12. Configuration and deployment
+
+`play-agent` is a developer CLI; there is no service to deploy. "Deployment" is
+installing the package, providing a sandbox image, and pointing it at a
+Playwright project.
+
+### 12.1 Environment variables
+
+All are read in `config.py::Config.from_env` (the CLI does not load `.env`).
+Values are never documented here.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `PLAY_AGENT_GROQ_API_KEY` | **yes** | — | Groq API credential |
+| `PLAY_AGENT_APP_PATH` | **yes** | — | Root of the Playwright project; the test file must be inside it; copied to the scratch workspace |
+| `PLAY_AGENT_APP_HOST` | **yes** | — | Host name of the app under test; `localhost`, `127.0.0.1`, `0.0.0.0` are rewritten to `host.docker.internal` for the container |
+| `PLAY_AGENT_APP_PORT` | no | `3000` | Port of the app under test; must be an integer |
+| `PLAY_AGENT_GROQ_MODEL` | no | `llama-3.3-70b-versatile` on `main` | Model id (see note) |
+| `PLAY_AGENT_SANDBOX_IMAGE` | no | `play-agent-sandbox:latest` | Docker image for the sandbox |
+| `PLAY_AGENT_DB_PATH` | no | `play_agent.sqlite3` | SQLite file |
+| `PLAY_AGENT_LOG_PATH` | no | `play_agent.log` | JSON-lines run log (overridable by `--log-path`) |
+| `PLAY_AGENT_OUTPUT_DIR` | no | `play-agent-output` | Where `report.md` / `repair.diff` go (overridable by `--output-dir`) |
+| `PLAY_AGENT_COMPONENT_SRC_ROOT` | no | unset | Frontend source root; enables component-source context in prompts |
+
+> **Model default.** On `main` the default is `llama-3.3-70b-versatile`, which
+> Groq answered with `404 model_not_found` for the key used in the project's CI
+> (the error surfaces as a `FAILED` run with the provider message).
+> `scripts/smoke_test_groq_diagnoser.py` defaults to `openai/gpt-oss-120b`. The
+> branch `ci/e2e-sandbox-verification` changes the default to that model and
+> updates the hard-coded cost rates (§6.4).
+
+`PLAY_AGENT_APP_HOST` / `_PORT` only feed the container's `APP_UNDER_TEST_URL`
+variable and the optional DOM probe. Verification itself runs the project's own
+`npx playwright test`; in the fixture app that starts its own servers inside the
+container (`webServer` in `playwright.config.ts`) with a hard-coded `baseURL` of
+`http://localhost:5173`, so the host/port variables do not change where those
+tests point.
+
+### 12.2 Install and local development
+
+```
+uv sync --all-extras                     # runtime + dev deps from uv.lock
+uv run play-agent --help
+uv run pytest tests/ --ignore=tests/test_container_integration.py   # no Docker needed
+uv run pytest tests/test_container_integration.py                   # needs Docker
+uv run ruff check src tests
+```
+
+The wheel is built with `hatchling` (`packages = ["src/play_agent"]`); the
+console script is `play-agent = play_agent.cli.main:cli`. `pytest` is configured
+with `pythonpath = ["src"]`, so tests run without installing the package.
+
+### 12.3 Requirements on the host
+
+* Python ≥ 3.11 and a reachable Docker daemon (`docker.from_env()`).
+* The sandbox image must exist locally, and must provide Node, `npx` and a
+  Playwright install matching the app's `@playwright/test` version, and must stay
+  running when started detached with a TTY.
+* The app's Playwright config must write a JSON report to
+  `test-results/results.json` (the default the tool looks for), and the failing
+  run must already have produced it — `play-agent` does **not** run the failing
+  test itself.
+* The scratch workspace copies the app **including `node_modules`**; the copied
+  dependencies run on Linux inside the container, so dependencies installed on
+  another OS may not work (**potential**, not verified).
+
+### 12.4 Sandbox image
+
+`main` contains no Dockerfile for `play-agent-sandbox:latest` (the README only
+names the image). The branch `ci/e2e-sandbox-verification` adds
+`docker/sandbox.Dockerfile` (base `mcr.microsoft.com/playwright:v<version>-noble`,
+`WORKDIR /app`, `CMD ["sleep","infinity"]`, version supplied by a build arg). In
+CI it builds successfully against the fixture's resolved Playwright version and
+passes a `node --version` / `npx playwright --version` smoke check.
+
+### 12.5 CI/CD
+
+| Workflow | Jobs | Notes |
+|---|---|---|
+| `.github/workflows/ci.yml` (on `main` and PRs) | `test`: `ruff check src tests` + unit tests excluding the container test; `integration`: `tests/test_container_integration.py` on a Docker-enabled runner | The integration job exercised the real container path |
+| `.github/workflows/e2e.yml` (branch `ci/e2e-sandbox-verification`) | build sandbox image, prepare a mutated fixture copy, produce a failing report, run `tests/e2e`, optionally run the real CLI against Groq when the `PLAY_AGENT_GROQ_API_KEY` repository secret exists | See §13.3 for its status |
+
+There is no release, packaging or deployment pipeline (**Unknown** whether the
+package is published anywhere).

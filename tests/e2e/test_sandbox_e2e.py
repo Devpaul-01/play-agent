@@ -15,6 +15,7 @@ Skipped unless PLAY_AGENT_E2E=1. Required environment:
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -49,11 +50,15 @@ class ScriptedDiagnoser:
 
     def diagnose_with_usage(self, evidence, test_source, is_re_diagnosis):
         self.seen_evidence.append(evidence)
+        # The stale testid appears in more than one test in the spec; pick the
+        # locator inside the test that is actually failing.
         source_bytes = test_source.encode("utf-8")
+        title_offset = len(test_source[: test_source.index(TEST_TITLE)].encode("utf-8"))
         call_id = next(
             c.locator_call_id
             for c in find_locator_calls(test_source)
-            if STALE_TESTID in source_bytes[c.start_byte : c.end_byte].decode("utf-8")
+            if c.start_byte > title_offset
+            and STALE_TESTID in source_bytes[c.start_byte : c.end_byte].decode("utf-8")
         )
         candidate = Candidate(rank=1, locator_call_id=call_id, reasoning="scripted")
         return DiagnosisResult(
@@ -124,6 +129,16 @@ def test_wrong_locator_fails_verification(app_path: Path, tmp_path: Path) -> Non
 
 
 def test_disallowed_expression_never_reaches_sandbox(app_path: Path, tmp_path: Path) -> None:
-    result, *_ = _run(app_path, tmp_path, 'page.evaluate("1")', reps=1)
+    result, _, store, log_path = _run(app_path, tmp_path, 'page.evaluate("1")', reps=1)
+
     assert result.final_phase == Phase.REJECTED
-    assert "allowlisted" in (result.rejection_reason or "")
+    # Never reached the sandbox: no attempt was verified or stored.
+    assert result.attempts_made == 0
+    assert list(store.list_attempts(result.run_id)) == []
+
+    # The rejection reason is not surfaced in rejection_reason (that is the
+    # generic "exhausted ..." message); it is recorded in the run log.
+    events = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    rejected = [e for e in events if e.get("passed_validation") is False]
+    assert rejected, "expected a diagnosis log line with passed_validation=false"
+    assert "allowlisted" in json.dumps(rejected[0])

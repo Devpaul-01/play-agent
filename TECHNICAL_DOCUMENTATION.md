@@ -23,6 +23,8 @@
 6. [APIs and interfaces](#6-apis-and-interfaces)
 7. [Data architecture](#7-data-architecture)
 8. [Core business logic](#8-core-business-logic)
+9. [Background processing and concurrency](#9-background-processing-and-concurrency)
+10. [Error handling and reliability](#10-error-handling-and-reliability)
 
 ---
 
@@ -757,3 +759,119 @@ literal-only rules. All evidence text is interpolated unescaped into the prompt.
   `mean_latency_ms`.
 
 Caveats on these metrics are in §14.
+
+---
+
+## 9. Background processing and concurrency
+
+**There are no queues, workers, schedulers or event handlers.** One CLI
+invocation is one synchronous run in one process. The items below are the only
+concurrency-related mechanisms in the code.
+
+| Mechanism | Where | Purpose |
+|---|---|---|
+| One helper thread per `exec_run` | `sandbox/container.py` | Lets the caller stop waiting after `timeout_seconds` (default 120) |
+| Polling loop, 0.1 s steps, 10 s cap | `Sandbox._wait_until_running` | Avoids exec racing the container's init (a bug first caught by the real-Docker CI job, per the code comment) |
+| `with` blocks | `SandboxedToolBelt`, `Sandbox`, `PatchWorkspace`, `RunLogger`, `Store` | Deterministic cleanup of container, scratch dir, log handle, DB handle |
+| SDK retries | `Groq(max_retries=3, timeout=30.0)` | Transient provider failures |
+
+**Idempotency.** None. Each `repair` mints a fresh `uuid4` run id, a fresh
+scratch copy and a fresh container; re-running the same test creates an
+independent run. Nothing is deduplicated, and a run cannot be resumed.
+
+**Retries.** Only the LLM SDK retries (3 times, at the HTTP layer; malformed
+*content* from the model is **not** retried — it raises `DiagnoserError`
+immediately). Docker calls are never retried. Candidate/re-diagnosis iteration
+(§8.4) is retry *policy*, not error recovery.
+
+**Concurrency control — what is and is not there.**
+
+* *No run-level lock.* The `Store` docstring and design doc refer to a lock keyed
+  on test identifier; a search of `src/` for `threading`, `Lock`, `filelock`,
+  `fcntl` finds none (confirmed). Two simultaneous runs against the same test are
+  not prevented or serialised.
+* *Isolation that does exist.* Each run owns its scratch workspace and its
+  container, so concurrent runs do not share files. Each container has its own
+  network namespace, so the fixture's own servers (ports 4000/5173 *inside* the
+  container) do not collide across runs.
+* *Shared resources.* Concurrent processes would share the SQLite file (SQLite's
+  own file locking applies), the default log file (appended; lines carry the
+  `run_id`) and the default output directory (each run writes under its own
+  `<run_id>/` subdirectory).
+* *Within a process.* `Store` is documented as not thread-safe; the eval runner
+  executes scenarios sequentially.
+
+**Race-condition prevention that does exist**
+
+1. `_wait_until_running` before the first exec (container start race).
+2. `PatchWorkspace.reset()` before every candidate, so a previous candidate's
+   edit can never leak into the next one.
+3. Locator IDs are re-resolved against the freshly reset file on every
+   `apply_patch`, and a missing ID is reported as "file may have changed".
+
+---
+
+## 10. Error handling and reliability
+
+### 10.1 Failure matrix
+
+| Situation | Detected by | Result |
+|---|---|---|
+| Test file path does not exist | `click.Path(exists=True)` | Click usage error (exit 2), nothing else runs |
+| Test file outside `PLAY_AGENT_APP_PATH` | belt `_relative_test_path` | `ToolError` → run `FAILED` |
+| Missing required env var / non-integer port | `Config.from_env` | `Configuration error: …`, exit 1 |
+| `PLAY_AGENT_APP_PATH` not a directory | `PatchWorkspace.__enter__` | **Uncaught `WorkspaceError` traceback** (confirmed) |
+| Docker daemon unreachable / image missing / container fails to start | `Sandbox` | `Sandbox error: …`, exit 1 |
+| Report file missing, not JSON, or test not in it | `collect_failure_evidence` | `ToolError` → `FAILED` |
+| Groq outage, auth or model error (e.g. 404 `model_not_found`) | `GroqDiagnoser` after 3 retries | `DiagnoserError` → `FAILED`, reason text includes the provider error |
+| Model returns no/wrong tool call, bad JSON, or missing fields | `GroqDiagnoser` | `DiagnoserError` → `FAILED` (no app-level retry) |
+| Model says not repairable, or no candidates | state machine | `REJECTED` |
+| Proposed expression/ID fails validation | `validate_patch` | candidate skipped; `REJECTED` only after retries exhausted |
+| Patched test fails or is flaky | `run_verification` | candidate skipped, same policy |
+| Sandbox exec error or timeout during verification | `Sandbox` → `ToolError` | run `FAILED` (not a "fail" outcome) |
+| Anything else (programming error, `IllegalTransition`, SQLite error) | `Driver` generic handler | run row finalised as `failed`, original exception **re-raised** (traceback at the CLI) |
+
+### 10.2 Reliability properties
+
+* **Fail closed.** A repair is reported as success only after a passing
+  verification. The user's file is never written, so a failed or crashed run has
+  no side effect on the repository.
+* **Teardown.** Container removal (`remove(force=True)`, `APIError` swallowed),
+  scratch-dir removal and log/DB handle closing are in `__exit__`/`finally`
+  paths. *Exception (potential, by code reading):* if `Sandbox._start()` raises
+  after the container has been created — e.g. `_wait_until_running` times out —
+  `__exit__` is not invoked for a failed `__enter__`, so that container is not
+  removed. The temp **output directory** is never removed by design.
+* **Audit trail.** Every tool call, diagnosis, state transition and the final
+  outcome are appended to the JSON-lines log, and the DB row is finalised even
+  on unexpected exceptions.
+* **Partial failures.** A flaky verification is treated as failure of that
+  candidate; the run continues with the next one. A hard exec error aborts the
+  whole run instead.
+
+### 10.3 Timeouts
+
+| Timeout | Value | Behaviour |
+|---|---|---|
+| Groq request | 30 s, 3 retries | then `DiagnoserError` |
+| Sandbox exec | 120 s (`SandboxConfig.timeout_seconds`) | raises `SandboxError`, but see below |
+| Container ready | 10 s | `SandboxError` |
+
+**The exec timeout does not bound wall-clock time (confirmed).** `exec_run`
+submits the Docker call to a `ThreadPoolExecutor` used as a context manager;
+leaving the `with` block waits for the worker thread. In a test with a 1 s limit
+and a command that takes 4 s, the `SandboxError` was raised after **4.0 s**. A
+truly hung command would therefore still block the caller. Separately, because a
+timed-out rep raises rather than returning "fail", a legitimately slow
+verification (the fixture starts two servers per run, against a 120 s budget)
+aborts the run as `FAILED`.
+
+**`--reps 0` verifies nothing (confirmed at the function level).**
+`run_verification(reps=0)` returns `outcome="pass"` with `reps_run=0` and never
+calls the sandbox, because `all([])` is true; the CLI option has no minimum.
+
+### 10.4 Recovery
+
+There is no recovery or resume. After a crash, the `runs` row may remain with a
+NULL `final_state`, and the scratch directory may remain in the OS temp
+location. Re-running starts from scratch.

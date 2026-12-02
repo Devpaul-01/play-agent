@@ -522,6 +522,69 @@ def test_parses_a_real_playwright_failure_report(tmp_path):
     assert evidence.stack_trace
 
 
+def _write_single_result_report(tmp_path, result: dict):
+    report = tmp_path / "results.json"
+    report.write_text(
+        json.dumps(
+            {
+                "suites": [
+                    {
+                        "file": "checkout.spec.ts",
+                        "specs": [
+                            {
+                                "title": "completes checkout",
+                                "tests": [{"results": [result]}],
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    return report
+
+
+def test_timeout_evidence_includes_the_locator_from_later_errors(
+    sample_test_file, tmp_path
+):
+    # For a timeout, Playwright's `error` is just the generic timeout line;
+    # the stale locator only appears in the following `errors` entry.
+    timeout = {"message": "Test timeout of 30000ms exceeded.", "stack": "Test timeout"}
+    locator = {
+        "message": (
+            "Error: locator.fill: Test timeout of 30000ms exceeded.\n"
+            "Call log:\n  - waiting for getByTestId('login-username')"
+        ),
+        "stack": "Error: locator.fill\n    at checkout.spec.ts:11:46",
+    }
+    report = _write_single_result_report(
+        tmp_path,
+        {"status": "timedOut", "error": timeout, "errors": [timeout, locator]},
+    )
+
+    evidence = collect_failure_evidence(
+        str(sample_test_file), "completes checkout", report_path=str(report)
+    )
+
+    assert "login-username" in evidence.error_message
+    assert evidence.error_message.count("Test timeout of 30000ms exceeded.") == 2
+    assert "checkout.spec.ts:11:46" in evidence.stack_trace
+
+
+def test_error_repeated_in_errors_is_not_duplicated(sample_test_file, tmp_path):
+    error = {"message": "locator resolved to 0 elements", "stack": "at checkout.spec.ts:5:10"}
+    report = _write_single_result_report(
+        tmp_path, {"status": "failed", "error": error, "errors": [error]}
+    )
+
+    evidence = collect_failure_evidence(
+        str(sample_test_file), "completes checkout", report_path=str(report)
+    )
+
+    assert evidence.error_message == "locator resolved to 0 elements"
+    assert evidence.stack_trace == "at checkout.spec.ts:5:10"
+
+
 def test_ansi_colour_codes_are_stripped_from_error_and_stack(tmp_path):
     # Real Playwright messages are colourised; escape codes are noise to a
     # model and corrupt logs.

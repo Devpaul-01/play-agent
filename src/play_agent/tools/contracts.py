@@ -114,14 +114,13 @@ def collect_failure_evidence(
             f"no result for test {test_title!r} in {test_file_path} within {report}"
         )
 
-    error = test_result.get("error") or {}
     attachments = test_result.get("attachments") or []
 
     return FailureEvidence(
         test_file_path=test_file_path,
         test_title=test_title,
-        error_message=_strip_ansi(error.get("message", "")),
-        stack_trace=_strip_ansi(error.get("stack", "")),
+        error_message=_collect_error_text(test_result, "message"),
+        stack_trace=_collect_error_text(test_result, "stack"),
         screenshot_path=_find_attachment_path(attachments, "screenshot"),
         trace_path=_find_attachment_path(attachments, "trace"),
     )
@@ -134,6 +133,27 @@ _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE.sub("", text)
+
+
+def _collect_error_text(test_result: dict, field: str) -> str:
+    """Join `field` (message or stack) across every error on the result.
+
+    Playwright's `error` is only the first entry of `errors`. For a timeout
+    the first entry is the bare "Test timeout of 30000ms exceeded." and the
+    useful part -- the failing locator and its call log -- is in a later
+    entry, so reading `error` alone hands the diagnoser no clue about what
+    broke. Both are read because neither is complete on its own: `error`
+    carries the stack while `errors` entries may carry only a message.
+    Repeats are dropped since `errors` usually includes `error` again.
+    """
+
+    entries = [test_result.get("error"), *(test_result.get("errors") or [])]
+    seen: list[str] = []
+    for entry in entries:
+        text = _strip_ansi((entry or {}).get(field, "")).strip()
+        if text and text not in seen:
+            seen.append(text)
+    return "\n\n".join(seen)
 
 
 def _default_report_path(test_file_path: Path) -> Path:

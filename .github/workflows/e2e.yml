@@ -121,6 +121,22 @@ jobs:
         if: env.HAS_GROQ_KEY != 'true'
         run: echo "::notice::Groq CLI step skipped - add the PLAY_AGENT_GROQ_API_KEY repository secret to enable it."
 
+      - name: Summarise the agent log for the failing CLI run
+        if: failure()
+        run: |
+          [ -f "$RUNNER_TEMP/play_agent.log" ] || exit 0
+          python3 - <<'PY' > "$RUNNER_TEMP/logs/05-agent-events.log"
+          import json, os
+          path = os.path.join(os.environ["RUNNER_TEMP"], "play_agent.log")
+          for raw in open(path):
+              try:
+                  e = json.loads(raw)
+              except ValueError:
+                  continue
+              rest = {k: v for k, v in e.items() if k not in ("run_id", "ts", "event")}
+              print(f"{e.get('event')}: {json.dumps(rest, default=str)}"[:290])
+          PY
+
       - name: Surface failing step output as annotations
         if: failure()
         run: |

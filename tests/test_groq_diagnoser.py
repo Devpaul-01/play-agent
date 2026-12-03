@@ -281,6 +281,39 @@ def test_diagnosis_prompt_omits_component_source_section_when_absent():
     assert "Relevant component source" not in prompt
 
 
+def test_diagnosis_prompt_lists_every_locator_call_with_its_id():
+    # Regression: ids were shown only for calls that resolved to a component
+    # match, so a stale locator (whose target no longer exists) never had
+    # its id shown and the model quoted the expression text instead.
+    response = make_tool_call_response("report_diagnosis", {"repairable": False, "candidates": []})
+    client = FakeGroqClient(responses=[response])
+    diagnoser = GroqDiagnoser(api_key="unused", model="test-model", client=client)
+    test_source = (
+        'await page.getByTestId("login-username").fill("ada");\n'
+        'await page.getByRole("button", { name: "Go" }).click();\n'
+    )
+
+    # No component_source_context: nothing resolved, as for a stale locator.
+    diagnoser.diagnose_with_usage(make_evidence(), test_source=test_source, is_re_diagnosis=False)
+
+    prompt = client.captured_calls[0]["messages"][0]["content"]
+    assert 'L1C7: page.getByTestId("login-username")' in prompt
+    assert 'L2C7: page.getByRole("button", { name: "Go" })' in prompt
+
+
+def test_diagnosis_prompt_says_when_no_locator_calls_exist():
+    response = make_tool_call_response("report_diagnosis", {"repairable": False, "candidates": []})
+    client = FakeGroqClient(responses=[response])
+    diagnoser = GroqDiagnoser(api_key="unused", model="test-model", client=client)
+
+    diagnoser.diagnose_with_usage(
+        make_evidence(), test_source="const x = 1;", is_re_diagnosis=False
+    )
+
+    prompt = client.captured_calls[0]["messages"][0]["content"]
+    assert "(none found)" in prompt
+
+
 def test_repair_prompt_includes_component_source_context_when_present():
     response = make_tool_call_response(
         "report_repair_expression", {"new_locator_expression": 'page.getByTestId("x")'}

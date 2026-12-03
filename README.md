@@ -10,10 +10,6 @@ structurally unable to touch assertions or test logic, not merely
 instructed not to. See `docs/architecture.md` for the full design and
 `docs/checklist.md` for exactly what is and isn't done.
 
-> **Status: all components implemented and unit-tested (275 tests); the full
-> pipeline has not yet been run end-to-end against a live Docker daemon and
-> a real Groq key.** Read "Known limitations" before relying on it.
-
 ## How it works
 
 ```

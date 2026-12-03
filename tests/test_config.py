@@ -45,7 +45,7 @@ def test_defaults_applied_when_optional_vars_absent(monkeypatch):
 
     config = Config.from_env()
 
-    assert config.groq_model == "llama-3.3-70b-versatile"
+    assert config.groq_model == "openai/gpt-oss-120b"
     assert config.app_under_test_port == 3000
     assert config.sandbox_image == "play-agent-sandbox:latest"
     assert config.db_path == "play_agent.sqlite3"

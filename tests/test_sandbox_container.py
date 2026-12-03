@@ -110,6 +110,25 @@ def test_start_drops_all_capabilities(config):
     assert call_kwargs["cap_drop"] == ["ALL"]
 
 
+def test_start_runs_as_host_user_so_the_mount_is_writable(config):
+    mock_client = MagicMock()
+    mock_client.containers.run.return_value = _running_container()
+
+    with (
+        patch("play_agent.sandbox.container.docker.from_env", return_value=mock_client),
+        patch("play_agent.sandbox.container.os.getuid", create=True, return_value=1001),
+        patch("play_agent.sandbox.container.os.getgid", create=True, return_value=127),
+        Sandbox(config),
+    ):
+        pass
+
+    call_kwargs = mock_client.containers.run.call_args.kwargs
+    assert call_kwargs["user"] == "1001:127"
+    assert call_kwargs["environment"]["HOME"] == "/tmp"
+    # Dropping capabilities must stay in force alongside the user mapping.
+    assert call_kwargs["cap_drop"] == ["ALL"]
+
+
 def test_missing_app_path_raises_before_container_starts(tmp_path):
     config = SandboxConfig(
         image="play-agent-fixture:latest",

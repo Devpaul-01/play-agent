@@ -91,6 +91,28 @@ def test_sandbox_mounts_are_isolated(dummy_app_checkout):
     assert "output" in output
 
 
+def test_sandbox_can_write_to_the_app_mount(dummy_app_checkout):
+    """Regression: with cap_drop=ALL, a root process in the container is
+    denied writes to host-owned mounts (EACCES), which broke Vite's config
+    cache and Playwright's test-results. The container must run as the
+    mount's owner so those writes succeed."""
+
+    config = SandboxConfig(
+        image="python:3.11-slim",
+        app_path=str(dummy_app_checkout),
+        app_host="localhost",
+        app_port=1,
+    )
+
+    with Sandbox(config) as sandbox:
+        exit_code, output = sandbox.exec_run(
+            ["sh", "-c", "mkdir -p /app/test-results && touch /app/test-results/probe"]
+        )
+
+    assert exit_code == 0, f"sandbox could not write to the app mount: {output}"
+    assert (dummy_app_checkout / "test-results" / "probe").exists()
+
+
 def test_sandbox_teardown_leaves_no_container_running(dummy_app_checkout):
     import docker
 

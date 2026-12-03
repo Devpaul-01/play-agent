@@ -15,6 +15,7 @@ Skipped unless PLAY_AGENT_E2E=1. Required environment:
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -49,11 +50,15 @@ class ScriptedDiagnoser:
 
     def diagnose_with_usage(self, evidence, test_source, is_re_diagnosis):
         self.seen_evidence.append(evidence)
+        # The stale testid appears in more than one test in the spec; pick the
+        # locator inside the test that is actually failing.
         source_bytes = test_source.encode("utf-8")
+        title_offset = len(test_source[: test_source.index(TEST_TITLE)].encode("utf-8"))
         call_id = next(
             c.locator_call_id
             for c in find_locator_calls(test_source)
-            if STALE_TESTID in source_bytes[c.start_byte : c.end_byte].decode("utf-8")
+            if c.start_byte > title_offset
+            and STALE_TESTID in source_bytes[c.start_byte : c.end_byte].decode("utf-8")
         )
         candidate = Candidate(rank=1, locator_call_id=call_id, reasoning="scripted")
         return DiagnosisResult(
@@ -79,6 +84,7 @@ def _run(app_path: Path, tmp_path: Path, proposal: str, reps: int):
         app_port=5173,
     )
     diagnoser = ScriptedDiagnoser(proposal)
+    verification_logs: list[str] = []
     store = Store(str(tmp_path / "e2e.sqlite3"))
     log_path = tmp_path / "e2e.log"
     with RunLogger.to_file("pending", str(log_path)) as logger, SandboxedToolBelt(
@@ -88,16 +94,29 @@ def _run(app_path: Path, tmp_path: Path, proposal: str, reps: int):
             component_src_root=str(app_path / "frontend" / "src"),
         )
     ) as tools:
+        # Spy on verification so a failing test can show what the sandbox printed.
+        real_run_verification = tools.run_verification
+
+        def spy(*args, **kwargs):
+            outcome = real_run_verification(*args, **kwargs)
+            verification_logs.append(f"[{outcome.outcome}, reps_run={outcome.reps_run}]\n{outcome.logs}")
+            return outcome
+
+        tools.run_verification = spy
         driver = Driver(store=store, tools=tools, diagnoser=diagnoser, logger=logger)
         result = driver.run(str(app_path / "tests" / "auth.spec.ts"), TEST_TITLE)
-    return result, diagnoser, store, log_path
+    return result, diagnoser, store, log_path, verification_logs
 
 
 def test_repairs_renamed_testid_end_to_end(app_path: Path, tmp_path: Path) -> None:
     proposal = f'page.getByTestId("{RENAMED_TESTID}")'
-    result, diagnoser, store, log_path = _run(app_path, tmp_path, proposal, reps=3)
+    result, diagnoser, store, log_path, vlogs = _run(app_path, tmp_path, proposal, reps=3)
 
-    assert result.final_phase == Phase.SUCCEEDED, result.rejection_reason
+    sandbox_output = "\n---\n".join(vlogs)[-4000:] or "(verification never ran)"
+    assert result.final_phase == Phase.SUCCEEDED, (
+        f"{result.rejection_reason}\nattempts_made={result.attempts_made}\n"
+        f"last sandbox output:\n{sandbox_output}"
+    )
     assert result.applied_expression == proposal
     assert result.diff and RENAMED_TESTID in result.diff
 
@@ -116,14 +135,22 @@ def test_repairs_renamed_testid_end_to_end(app_path: Path, tmp_path: Path) -> No
 
 
 def test_wrong_locator_fails_verification(app_path: Path, tmp_path: Path) -> None:
-    result, *_ = _run(
-        app_path, tmp_path, 'page.getByTestId("no-such-element")', reps=1
-    )
+    result, *_ = _run(app_path, tmp_path, 'page.getByTestId("no-such-element")', reps=1)
     assert result.final_phase == Phase.REJECTED
     assert result.final_phase != Phase.SUCCEEDED
 
 
 def test_disallowed_expression_never_reaches_sandbox(app_path: Path, tmp_path: Path) -> None:
-    result, *_ = _run(app_path, tmp_path, 'page.evaluate("1")', reps=1)
+    result, _, store, log_path, _ = _run(app_path, tmp_path, 'page.evaluate("1")', reps=1)
+
     assert result.final_phase == Phase.REJECTED
-    assert "allowlisted" in (result.rejection_reason or "")
+    # Never reached the sandbox: no attempt was verified or stored.
+    assert result.attempts_made == 0
+    assert list(store.list_attempts(result.run_id)) == []
+
+    # The rejection reason is not surfaced in rejection_reason (that is the
+    # generic "exhausted ..." message); it is recorded in the run log.
+    events = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    rejected = [e for e in events if e.get("passed_validation") is False]
+    assert rejected, "expected a diagnosis log line with passed_validation=false"
+    assert "allowlisted" in json.dumps(rejected[0])

@@ -21,6 +21,7 @@ this against a real app.
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import tempfile
 import time
 import uuid
@@ -37,6 +38,23 @@ from docker.models.containers import Container
 class SandboxError(Exception):
     """Infrastructure failure standing up or tearing down the sandbox --
     distinct from a tool result indicating a repair attempt didn't work."""
+
+
+def _host_user() -> str | None:
+    """`uid:gid` of the host user running play-agent, or None where the
+    platform has no such concept (Windows).
+
+    The sandbox drops ALL capabilities, including CAP_DAC_OVERRIDE, so a
+    root process in the container is no longer exempt from file permission
+    checks. The app mount is owned by the host user, so running as root
+    would make it unwritable (Vite's config cache, Playwright's
+    test-results). Running as the mount's owner keeps cap_drop=ALL intact
+    and makes the mount writable without widening privileges.
+    """
+
+    if not hasattr(os, "getuid"):
+        return None
+    return f"{os.getuid()}:{os.getgid()}"
 
 
 @dataclass(frozen=True)
@@ -119,9 +137,16 @@ class Sandbox:
                     },
                 },
                 working_dir=self._config.app_path_container,
+                user=_host_user(),
                 network_mode="bridge",
                 extra_hosts={self._HOST_GATEWAY_NAME: "host-gateway"},
-                environment={"APP_UNDER_TEST_URL": app_url},
+                environment={
+                    "APP_UNDER_TEST_URL": app_url,
+                    # The host uid has no passwd entry or home directory in
+                    # the image; npm/npx and Playwright still need a
+                    # writable HOME for their caches and logs.
+                    "HOME": "/tmp",
+                },
                 nano_cpus=int(self._config.cpu_limit * 1_000_000_000),
                 mem_limit=self._config.memory_limit,
                 cap_drop=["ALL"],

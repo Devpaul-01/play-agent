@@ -56,7 +56,7 @@ class Config:
 
         return Config(
             groq_api_key=require("PLAY_AGENT_GROQ_API_KEY"),
-            groq_model=os.environ.get("PLAY_AGENT_GROQ_MODEL", "llama-3.3-70b-versatile"),
+            groq_model=os.environ.get("PLAY_AGENT_GROQ_MODEL", "openai/gpt-oss-120b"),
             app_under_test_path=require("PLAY_AGENT_APP_PATH"),
             app_under_test_host=require("PLAY_AGENT_APP_HOST"),
             app_under_test_port=port,

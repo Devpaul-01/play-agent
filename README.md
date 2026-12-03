@@ -68,7 +68,7 @@ All configuration is environment variables, read in exactly one place
 | `PLAY_AGENT_APP_PATH` | yes | | Local checkout of the app under test (mounted into the sandbox) |
 | `PLAY_AGENT_APP_HOST` | yes | | Bare **hostname** of the app, e.g. `localhost`. Not a URL. |
 | `PLAY_AGENT_APP_PORT` | no | `3000` | App port. The sandbox builds `http://<host>:<port>` itself. |
-| `PLAY_AGENT_GROQ_MODEL` | no | `llama-3.3-70b-versatile` | Diagnosis model |
+| `PLAY_AGENT_GROQ_MODEL` | no | `openai/gpt-oss-120b` | Diagnosis model |
 | `PLAY_AGENT_SANDBOX_IMAGE` | no | `play-agent-sandbox:latest` | Docker image the sandbox runs |
 | `PLAY_AGENT_COMPONENT_SRC_ROOT` | no | unset | Frontend `src/` directory, e.g. `<app>/frontend/src`. Enables component-source evidence; omit it and diagnosis runs without. |
 | `PLAY_AGENT_DB_PATH` | no | `play_agent.sqlite3` | SQLite run/attempt store |

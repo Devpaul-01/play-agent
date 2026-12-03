@@ -27,6 +27,7 @@ from groq.types.chat import ChatCompletionToolParam
 
 from play_agent.orchestrator.states import Candidate
 from play_agent.tools.contracts import FailureEvidence
+from play_agent.tools.patch_validation import find_locator_calls
 
 _PRICING_USD_PER_MILLION_TOKENS = {
     "prompt": 0.15,
@@ -322,11 +323,32 @@ Stack trace:
 
 Test source (locator calls are what you may propose replacing):
 {test_source}
+
+Replaceable locator calls. Each candidate's locator_call_id must be one of \
+these ids, copied exactly (not the expression text):
+{_format_locator_calls(test_source)}
 {component_source_section}{retry_note}
 
 Only propose a fix if you believe this is genuinely a stale-locator issue. \
 If the failure looks like a real application bug, an unrelated timeout, or \
 something else that changing a locator cannot fix, report repairable=false."""
+
+
+def _format_locator_calls(test_source: str) -> str:
+    """List every replaceable locator call as `<id>: <expression>`.
+
+    Ids are positional (e.g. L11C21), so the model cannot guess them from
+    the source text. They used to appear only in the component-source
+    context, and only for calls that resolved to a component match -- which
+    excludes exactly the stale locators, whose target no longer exists. The
+    model then fell back to quoting the expression and the patch was
+    rejected as an unknown id.
+    """
+
+    calls = find_locator_calls(test_source)
+    if not calls:
+        return "(none found)"
+    return "\n".join(f"{call.locator_call_id}: {call.source_text}" for call in calls)
 
 
 def _build_repair_prompt(evidence: FailureEvidence, candidate: Candidate) -> str:

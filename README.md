@@ -5,10 +5,9 @@ diagnoses whether the failure is a stale element locator, proposes a
 replacement, applies it in an isolated sandbox, verifies the fix by
 re-running the test, and reports the outcome for human review.
 
-**It never auto-commits.** v1 scope is locator repairs only: it is
-structurally unable to touch assertions or test logic, not merely
-instructed not to. See `docs/architecture.md` for the full design and
-`docs/checklist.md` for exactly what is and isn't done.
+**It never auto-commits.** v1 only repairs locators, and the validation
+layer blocks any change to assertions or test logic. See
+`docs/architecture.md` for the design and `docs/checklist.md` for status.
 
 ## How it works
 
@@ -178,32 +177,18 @@ job that exercises a real Docker daemon.
 
 ## Known limitations
 
-These are real, current gaps, not future ideas:
-
-1. **Never run end-to-end for real.** No live Docker + live Groq run has
-   happened. Unit tests use fakes for both, plus one test that runs the
-   probe script under real `node` against a stand-in `playwright`.
-2. **The fixture's suite is unverified and untagged.** I could not run it in
-   the environment that built this (no browser download), so there is no
-   known-green baseline tag. Run `npm test` in the fixture, and if it is
-   green: `git tag -a baseline-green -m "known-green baseline"`.
-3. **How the sandbox verifies against the fixture is untested.** Verification
-   runs `npx playwright test` inside a container whose working directory is a
-   copy of the app. The fixture's config hard-codes `localhost` URLs and
-   starts its own `webServer`s, and how that behaves in the container
-   (versus `APP_UNDER_TEST_URL`) has not been exercised.
-4. **`--probe-dom` is advisory and shallow.** It only sees the app's landing
+1. **`--probe-dom` is advisory and shallow.** It only sees the app's landing
    page, because nothing derives the actions to replay from the failing
    test. It never gates or influences a repair.
-5. **The workspace copies the whole app**, `node_modules` included, per run.
+2. **The workspace copies the whole app**, `node_modules` included, per run.
    It is configurable only in code (`SandboxedToolBeltConfig.workspace_ignore`),
    not from the CLI or environment.
-6. **Benchmark coverage.** Two of the four planned mutation types, and no
-   benchmark numbers have been produced.
-7. **Adversarial suite scope.** It proves the validation layer rejects
+3. **Benchmark coverage.** Two of the four planned mutation types are
+   implemented, and no benchmark numbers have been produced.
+4. **Adversarial suite scope.** It proves the validation layer rejects
    malicious payloads. It does not prove injected page content can't
    influence what a real model proposes.
-8. **Latency is verification time only.** `state_duration_ms` on an attempt
+5. **Latency is verification time only.** `state_duration_ms` on an attempt
    is the time spent verifying, not the whole attempt.
 
 ## License

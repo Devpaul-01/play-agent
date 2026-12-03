@@ -20,6 +20,7 @@ same as the other tools.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 from groq import APIError, Groq
@@ -203,7 +204,7 @@ class GroqDiagnoser:
             candidates = tuple(
                 Candidate(
                     rank=i + 1,
-                    locator_call_id=c["locator_call_id"],
+                    locator_call_id=_normalize_locator_call_id(c["locator_call_id"]),
                     reasoning=c["reasoning"],
                 )
                 for i, c in enumerate(raw_candidates)
@@ -325,13 +326,33 @@ Test source (locator calls are what you may propose replacing):
 {test_source}
 
 Replaceable locator calls. Each candidate's locator_call_id must be one of \
-these ids, copied exactly (not the expression text):
+these ids, copied exactly. Reply with only the id (for example L12C5), not \
+the expression:
 {_format_locator_calls(test_source)}
 {component_source_section}{retry_note}
 
 Only propose a fix if you believe this is genuinely a stale-locator issue. \
 If the failure looks like a real application bug, an unrelated timeout, or \
 something else that changing a locator cannot fix, report repairable=false."""
+
+
+_LOCATOR_CALL_ID = re.compile(r"L\d+C\d+")
+
+
+def _normalize_locator_call_id(raw: object) -> object:
+    """Reduce a model-supplied id to the bare `L<line>C<col>` token.
+
+    The prompt lists calls as "<id>: <expression>", and models sometimes
+    echo the whole line back. A leading id is unambiguous, so accept it;
+    anything else is returned unchanged and rejected later by the patch
+    validator, which still requires an exact match against the source.
+    """
+
+    if isinstance(raw, str):
+        match = _LOCATOR_CALL_ID.match(raw.strip())
+        if match:
+            return match.group(0)
+    return raw
 
 
 def _format_locator_calls(test_source: str) -> str:

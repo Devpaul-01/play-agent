@@ -314,6 +314,45 @@ def test_diagnosis_prompt_says_when_no_locator_calls_exist():
     assert "(none found)" in prompt
 
 
+@pytest.mark.parametrize(
+    "echoed, expected",
+    [
+        ('L11C11: page.getByTestId("login-username")', "L11C11"),
+        ("  L3C4  ", "L3C4"),
+        ("L3C4", "L3C4"),
+    ],
+)
+def test_candidate_id_echoed_with_its_expression_is_reduced_to_the_id(echoed, expected):
+    response = make_tool_call_response(
+        "report_diagnosis",
+        {"repairable": True, "candidates": [{"locator_call_id": echoed, "reasoning": "stale"}]},
+    )
+    client = FakeGroqClient(responses=[response])
+    diagnoser = GroqDiagnoser(api_key="unused", model="test-model", client=client)
+
+    result = diagnoser.diagnose_with_usage(
+        make_evidence(), test_source="...", is_re_diagnosis=False
+    )
+
+    assert result.candidates[0].locator_call_id == expected
+
+
+def test_candidate_id_that_is_not_an_id_is_left_for_the_validator_to_reject():
+    quoted = 'page.getByTestId("login-username")'
+    response = make_tool_call_response(
+        "report_diagnosis",
+        {"repairable": True, "candidates": [{"locator_call_id": quoted, "reasoning": "stale"}]},
+    )
+    client = FakeGroqClient(responses=[response])
+    diagnoser = GroqDiagnoser(api_key="unused", model="test-model", client=client)
+
+    result = diagnoser.diagnose_with_usage(
+        make_evidence(), test_source="...", is_re_diagnosis=False
+    )
+
+    assert result.candidates[0].locator_call_id == quoted
+
+
 def test_repair_prompt_includes_component_source_context_when_present():
     response = make_tool_call_response(
         "report_repair_expression", {"new_locator_expression": 'page.getByTestId("x")'}
